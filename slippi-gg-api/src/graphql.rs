@@ -9,6 +9,20 @@ use dolphin_integrations::Log;
 
 use super::APIClient;
 
+/// Environment variable that overrides the Slippi GraphQL API endpoint.
+pub const API_URL_ENV_VAR: &str = "SLIPPI_API_URL";
+
+const DEFAULT_ENDPOINT: &str = "https://internal.slippi.gg/graphql";
+
+fn resolve_endpoint() -> Cow<'static, str> {
+    std::env::var(API_URL_ENV_VAR)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed(DEFAULT_ENDPOINT))
+}
+
 /// Various errors that can happen during a GraphQL request.
 #[derive(Debug, Error)]
 pub enum GraphQLError {
@@ -56,7 +70,7 @@ impl GraphQLBuilder {
 
         Self {
             client,
-            endpoint: Cow::Borrowed("https://internal.slippi.gg/graphql"),
+            endpoint: resolve_endpoint(),
             response_field: None,
             body,
             request_timeout: super::default_timeout(),
@@ -167,4 +181,63 @@ where
     };
 
     serde_json::from_value(data).map_err(GraphQLError::InvalidResponseJSON)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn capture() -> Self {
+            Self {
+                prev: std::env::var(API_URL_ENV_VAR).ok(),
+            }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(val) => std::env::set_var(API_URL_ENV_VAR, val),
+                    None => std::env::remove_var(API_URL_ENV_VAR),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_endpoint_honors_slippi_api_url_env() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::capture();
+        let client = APIClient::new("4.0.0-test");
+
+        unsafe {
+            std::env::remove_var(API_URL_ENV_VAR);
+        }
+        assert_eq!(resolve_endpoint().as_ref(), DEFAULT_ENDPOINT);
+        assert_eq!(client.graphql("query { ping }").endpoint.as_ref(), DEFAULT_ENDPOINT);
+
+        unsafe {
+            std::env::set_var(API_URL_ENV_VAR, "   \t  ");
+        }
+        assert_eq!(resolve_endpoint().as_ref(), DEFAULT_ENDPOINT);
+
+        unsafe {
+            std::env::set_var(API_URL_ENV_VAR, "  http://127.0.0.1:8080/graphql ");
+        }
+        assert_eq!(resolve_endpoint().as_ref(), "http://127.0.0.1:8080/graphql");
+        assert_eq!(
+            client.graphql("query { ping }").endpoint.as_ref(),
+            "http://127.0.0.1:8080/graphql"
+        );
+    }
 }
